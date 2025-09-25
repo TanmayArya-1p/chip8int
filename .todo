@@ -1,0 +1,11 @@
+Modernize Codebase
+Add Execution Count to Each Instruction
+Create a JIT class that spawns a thread and exploses itnerfaces for putting stuff in threads
+define a JITifyOrder struct that would be passed to the jit class
+Create a builder class that would take in a chip8 instruction chunk and x86 it
+Verify if the x86 stuff is working
+add a mutex to the instructions so we can patch with jitcall
+Implement a jitcall instruction
+Make the interpreter call the appropraite function when it sees a jitcall instruction
+Code review with AI and fix all bugs
+Test and Done
