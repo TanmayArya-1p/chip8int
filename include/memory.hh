@@ -2,14 +2,14 @@
 
 #include <array>
 #include <cstdint>
-#include <string>
-#include "instruction.h"
-typedef uint16_t word;
+#include <string_view>
+#include "instruction.hh"
+
 
 namespace chip8 {
     constexpr uint16_t MEMORY_SIZE = 1<<12;
 
-    constexpr std::array<uint16_t,80> chip8_fontset = {
+    constexpr std::array<uint8_t,80> chip8_fontset = {
         0xF0, 0x90, 0x90, 0x90, 0xF0, // 0
         0x20, 0x60, 0x20, 0x20, 0x70, // 1
         0xF0, 0x10, 0xF0, 0x80, 0xF0, // 2
@@ -28,20 +28,22 @@ namespace chip8 {
         0xF0, 0x80, 0xF0, 0x80, 0x80  // F
     };
 
+
     class Memory {
         private:
-            static std::array<uint8_t, MEMORY_SIZE> buffer; //4 kilobytes memory
+            std::array<Nibble, MEMORY_SIZE> buffer;
         public:
             Memory();
-            static void clear();
+            void clear();
 
-            //address is 3 hex chars so 000 - FFF
-            static uint8_t read(word address);
-            static void write(word address, uint8_t value);
-            static void write_word(word content, word address);
-            static word read_word(word address);
-            static void load_font();
-            static void load_rom(const std::string& path);
-            static instruction::Instruction read_instruction(word address);
+            Nibble read_nibble(const Word& address) const;
+            Word read_word(const Word& address) const;
+            Instruction read_instruction(const Word& address) const;
+
+            void write_nibble(const Word& address, const Nibble& value);
+            void write_word(const Word& address, const Word& content);
+
+            void load_font();
+            void load_rom(std::string_view path);
     };
 } //namespace chip8
