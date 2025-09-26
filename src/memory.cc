@@ -61,4 +61,10 @@ void Memory::load_rom(std::string_view path) {
   rom.close();
 }
 
+void Memory::patch_jitcall(Word address) {
+    if (address + 1 >= MEMORY_SIZE) return;
+    buffer[address]     = 0xFF;
+    buffer[address + 1] = 0xFF;
+}
+
 }  // namespace chip8

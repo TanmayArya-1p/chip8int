@@ -45,5 +45,10 @@ namespace chip8 {
 
             void load_font();
             void load_rom(std::string_view path);
+
+            uint8_t* data() noexcept { return buffer.data(); }
+            const uint8_t* data() const noexcept { return buffer.data(); }
+
+            void patch_jitcall(Word address);
     };
 } //namespace chip8
