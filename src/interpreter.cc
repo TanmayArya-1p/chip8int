@@ -6,6 +6,7 @@
 #include "../include/interpreter.hh"
 #include "../include/config.hh"
 #include "../include/input.hh"
+#include "../include/jit.hh"
 
 namespace chip8 {
 
@@ -254,6 +255,10 @@ Word CPU_Pimpl::next_instructions_impl(Registers &regs, Memory &memory,
           // FX65 - load V0..VX from memory at I
           for (Nibble i = 0; i <= x; i++)
             regs.v[i] = memory.read_nibble(static_cast<Word>(regs.i + i));
+          break;
+        case 0xFF:
+          std::cerr << "[JIT] JITCALL sentinel reached interpreter at PC 0x"
+                    << std::hex << (regs.pc - 2) << " — JIT table miss?\n";
           break;
         default:
           std::cerr << "Unknown 0xF opcode nn: " << std::hex
