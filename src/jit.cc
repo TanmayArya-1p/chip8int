@@ -1,19 +1,25 @@
-//   rbx = regs ptr   (callee saved)
-//   r12 = mem ptr    (callee saved)
-//   rax/rcx/rdx/r8/r9 = scratch   caller saved
+#include <llvm/ExecutionEngine/Orc/ExecutionUtils.h>
+#include <llvm/ExecutionEngine/Orc/LLJIT.h>
+#include <llvm/ExecutionEngine/Orc/ThreadSafeModule.h>
+#include <llvm/IR/BasicBlock.h>
+#include <llvm/IR/Function.h>
+#include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/LLVMContext.h>
+#include <llvm/IR/Module.h>
+#include <llvm/IR/Verifier.h>
+#include <llvm/Support/Error.h>
+#include <llvm/Support/TargetSelect.h>
+#include <llvm/Support/raw_ostream.h>
 
-#include <asmjit/core.h>
-#include <asmjit/x86.h>
-
-#include <cstdlib>
+#include <atomic>
 #include <cstddef>
+#include <cstdlib>
 #include <iostream>
-#include <type_traits>
 #include <vector>
 
 #include "../include/config.hh"
-#include "../include/interpreter.hh"
 #include "../include/instruction.hh"
+#include "../include/interpreter.hh"
 #include "../include/jit.hh"
 
 namespace {
@@ -24,16 +30,14 @@ const size_t I_OFF  = __builtin_offsetof(chip8::Registers, i);
 
 bool is_jitable(const chip8::Instruction& ins) noexcept {
     using namespace chip8;
-    uint8_t op = ins.opnibble();
-    uint8_t nn = ins.nn();
+    const uint8_t op = ins.opnibble();
+    const uint8_t nn = ins.nn();
 
     switch (op) {
         case 0x6: case 0x7: case 0xA: case 0xC:
-            // immediate register ops
             return true;
 
         case 0x8:
-            // all arithmetic and logic instructions
             switch (ins.n3()) {
                 case 0x0: case 0x1: case 0x2: case 0x3:
                 case 0x4: case 0x5: case 0x6: case 0x7: case 0xE:
@@ -42,37 +46,34 @@ bool is_jitable(const chip8::Instruction& ins) noexcept {
             }
 
         case 0xF:
-            // memory / index-register ops
             switch (nn) {
                 case 0x1E: case 0x29: case 0x33: case 0x55: case 0x65:
                     return true;
                 default: return false;
             }
+
         default: return false;
     }
 }
 
 chip8::jit::JITFunc compile_trace(
-    asmjit::JitRuntime& rt,
-    chip8::Word         start_pc,
-    const uint8_t*      mem_buf,
-    chip8::Word&        end_pc,
-    bool                lsm)   // legacy shift mode
+    llvm::orc::LLJIT& jit,
+    chip8::Word        start_pc,
+    const uint8_t*     mem_buf,
+    chip8::Word&       end_pc,
+    bool               lsm,        // legacy shift mode
+    uint64_t           trace_id)
 {
     using namespace chip8;
-    using namespace asmjit;
-    using namespace asmjit::x86;
 
     struct Entry { Word addr; Instruction instr; };
     std::vector<Entry> trace;
     trace.reserve(32);
 
     Word pc = start_pc;
-    while (pc + 1 < MEMORY_SIZE && trace.size() < chip8::jit::MAX_TRACE_LENGTH)
-    {
+    while (pc + 1 < MEMORY_SIZE && trace.size() < chip8::jit::MAX_TRACE_LENGTH) {
         Word raw = static_cast<Word>((mem_buf[pc] << 8) | mem_buf[pc + 1]);
-        if (raw == chip8::jit::JITCALL) break; // already jit'd
-
+        if (raw == chip8::jit::JITCALL) break; // already patched
         Instruction ins(raw);
         if (!is_jitable(ins)) break;
         trace.push_back({pc, ins});
@@ -82,228 +83,239 @@ chip8::jit::JITFunc compile_trace(
 
     if (trace.empty()) return nullptr;
 
-    // asmjit stuff now
-    CodeHolder code;
-    code.init(rt.environment(), rt.cpu_features());
-    Assembler a(&code);
+    auto ctx = std::make_unique<llvm::LLVMContext>();
+    auto& c  = *ctx;
+    auto mod = std::make_unique<llvm::Module>("chip8_jit", c);
 
-    a.push(rbx);
-    a.push(r12);
-    a.mov(rbx, rdi);   // rbx = register ptr
-    a.mov(r12, rsi);   // r12 = mem ptr
+    const std::string fname = "chip8_jit_" + std::to_string(trace_id);
+
+    auto* i8_ty   = llvm::Type::getInt8Ty(c);
+    auto* i16_ty  = llvm::Type::getInt16Ty(c);
+    auto* i32_ty  = llvm::Type::getInt32Ty(c);
+    auto* i64_ty  = llvm::Type::getInt64Ty(c);
+    auto* void_ty = llvm::Type::getVoidTy(c);
+    auto* ptr_ty  = llvm::PointerType::get(c, 0);
+
+    auto* fn_ty = llvm::FunctionType::get(void_ty, {ptr_ty, ptr_ty}, false);
+    auto* fn = llvm::Function::Create(
+        fn_ty, llvm::Function::ExternalLinkage, fname, *mod);
+    fn->setCallingConv(llvm::CallingConv::C);
+
+    auto* entry_bb = llvm::BasicBlock::Create(c, "entry", fn);
+    llvm::IRBuilder<> ir(entry_bb);
+
+    llvm::Value* regs_arg = fn->getArg(0);
+    llvm::Value* mem_arg  = fn->getArg(1);
+    regs_arg->setName("regs");
+    mem_arg->setName("mem");
+
+    auto byte_gep = [&](llvm::Value* base, uint64_t off) -> llvm::Value* {
+        if (off == 0) return base;
+        return ir.CreateGEP(i8_ty, base, ir.getInt64(off));
+    };
+
+    auto vx_ptr = [&](uint8_t x) { return byte_gep(regs_arg, V_OFF + x); };
+    auto vy_ptr = [&](uint8_t y) { return byte_gep(regs_arg, V_OFF + y); };
+    auto vf_ptr = [&]()          { return byte_gep(regs_arg, V_OFF + 0xF); };
+    auto vi_ptr = [&]()          { return byte_gep(regs_arg, I_OFF); };
+
+    auto load8  = [&](llvm::Value* ptr) -> llvm::Value* {
+        return ir.CreateLoad(i8_ty, ptr);
+    };
+    auto store8 = [&](llvm::Value* val, llvm::Value* ptr) {
+        ir.CreateStore(val, ptr);
+    };
+
+    auto load16  = [&](llvm::Value* ptr) -> llvm::Value* {
+        return ir.CreateAlignedLoad(i16_ty, ptr, llvm::Align(1));
+    };
+    auto store16 = [&](llvm::Value* val, llvm::Value* ptr) {
+        ir.CreateAlignedStore(val, ptr, llvm::Align(1));
+    };
 
     for (const auto& [addr, ins] : trace) {
-        const uint8_t op  = ins.opnibble();
-        const uint8_t x   = ins.n1();
-        const uint8_t y   = ins.n2();
-        const uint8_t n   = ins.n3();
-        const uint8_t nn  = ins.nn();
+        const uint8_t  op  = ins.opnibble();
+        const uint8_t  x   = ins.n1();
+        const uint8_t  y   = ins.n2();
+        const uint8_t  n   = ins.n3();
+        const uint8_t  nn  = ins.nn();
         const uint16_t nnn = ins.nnn();
 
-        auto vx_mem   = [&]{ return byte_ptr(rbx, static_cast<int32_t>(V_OFF + x)); };
-        auto vy_mem   = [&]{ return byte_ptr(rbx, static_cast<int32_t>(V_OFF + y)); };
-        auto vf_mem   = [&]{ return byte_ptr(rbx, static_cast<int32_t>(V_OFF + 0xF)); };
-        auto vi_mem   = [&]{ return  word_ptr(rbx, static_cast<int32_t>(I_OFF)); };
-
         switch (op) {
+
             case 0x6: {
-                a.mov(vx_mem(), nn); // vx = nn
+                store8(ir.getInt8(nn), vx_ptr(x));
                 break;
             }
+
             case 0x7: {
-                a.add(vx_mem(), nn);  // vx += nn
+                auto* vx  = load8(vx_ptr(x));
+                auto* res = ir.CreateAdd(vx, ir.getInt8(nn));
+                store8(res, vx_ptr(x));
                 break;
             }
+
             case 0x8: {
                 switch (n) {
-                    case 0x0: {
-                        // movzx : move with zero extend
-                        a.movzx(eax, vy_mem());
-                        // bug fix: you have to move all 32 bits to zero out the upper bits
-                        // or else it will stall due to register renaming
-                        a.mov(vx_mem(), al);
+
+                    case 0x0: { // VX = VY
+                        store8(load8(vy_ptr(y)), vx_ptr(x));
                         break;
                     }
-                    case 0x1: {
-                        a.movzx(eax, vy_mem());
-                        a.or_(vx_mem(), al); // vx |= vy;
+                    case 0x1: { // VX |= VY
+                        auto* vx = load8(vx_ptr(x));
+                        auto* vy = load8(vy_ptr(y));
+                        store8(ir.CreateOr(vx, vy), vx_ptr(x));
                         break;
                     }
-                    case 0x2: {
-                        a.movzx(eax, vy_mem());
-                        a.and_(vx_mem(), al); // vx &= vy;
+                    case 0x2: { // VX &= VY
+                        auto* vx = load8(vx_ptr(x));
+                        auto* vy = load8(vy_ptr(y));
+                        store8(ir.CreateAnd(vx, vy), vx_ptr(x));
                         break;
                     }
-                    case 0x3: {
-                        a.movzx(eax, vy_mem());
-                        a.xor_(vx_mem(), al); // vx ^= vy;
+                    case 0x3: { // VX ^= VY
+                        auto* vx = load8(vx_ptr(x));
+                        auto* vy = load8(vy_ptr(y));
+                        store8(ir.CreateXor(vx, vy), vx_ptr(x));
                         break;
                     }
                     case 0x4: {
-                        // VX += VY
-                        // VF = carry
-                        a.movzx(eax, vx_mem());
-                        a.movzx(ecx, vy_mem());
-                        a.add(eax, ecx); // vx += vy
-                        a.xor_(edx, edx); // prep dl to hold the carry
-
-                        a.cmp(eax, 256);
-                        a.setae(dl); // dl = carry
-                        a.mov(vf_mem(), dl); // VF = dl(carry)
-                        a.mov(vx_mem(), al); // VX = sum & 0xFF
+                        // VX += VY ;  VF = carry
+                        auto* vxe  = ir.CreateZExt(load8(vx_ptr(x)), i16_ty);
+                        auto* vye  = ir.CreateZExt(load8(vy_ptr(y)), i16_ty);
+                        auto* sum  = ir.CreateAdd(vxe, vye);
+                        auto* cmp  = ir.CreateICmpUGE(sum, ir.getInt16(256));
+                        auto* flag = ir.CreateZExt(cmp, i8_ty);
+                        auto* res  = ir.CreateTrunc(sum, i8_ty);
+                        store8(res,  vx_ptr(x));
+                        store8(flag, vf_ptr());
                         break;
                     }
                     case 0x5: {
-                        // VX -= VY
-                        // VF = VX >= VY
-                        a.movzx(eax, vx_mem());
-                        a.movzx(ecx, vy_mem());
-                        a.xor_(edx, edx);// prep to hold the carry
-
-                        a.cmp(eax, ecx);
-                        a.setae(dl); // set vf flag
-
-                        a.sub(al, cl);
-                        a.mov(vx_mem(), al);
-                        a.mov(vf_mem(), dl);
+                        // VX -= VY ;  VF = (VX >= VY) before subtraction
+                        auto* vx   = load8(vx_ptr(x));
+                        auto* vy   = load8(vy_ptr(y));
+                        auto* cmp  = ir.CreateICmpUGE(vx, vy);
+                        auto* flag = ir.CreateZExt(cmp, i8_ty);
+                        auto* res  = ir.CreateSub(vx, vy);
+                        store8(res,  vx_ptr(x));
+                        store8(flag, vf_ptr());
                         break;
                     }
                     case 0x6: {
-                        // VX >>= 1
-                        // VF = old lsb
-
-                        if (lsm) { // legacy shift mode
-                            a.movzx(eax, vy_mem());
-                            a.mov(vx_mem(), al);
-                        }
-
-                        a.movzx(eax, vx_mem());
-                        a.mov(ecx, eax);
-
-                        a.and_(ecx, 1); // ecx = lsb
-
-                        a.shr(al, 1);
-                        a.mov(vx_mem(), al); // VX = shifted
-                        a.mov(vf_mem(), cl); // VF = lsb
+                        // VX >>= 1 ;  VF = old LSB
+                        if (lsm) store8(load8(vy_ptr(y)), vx_ptr(x));
+                        auto* vx      = load8(vx_ptr(x));
+                        auto* lsb     = ir.CreateAnd(vx, ir.getInt8(1));
+                        auto* shifted = ir.CreateLShr(vx, ir.getInt8(1));
+                        store8(shifted, vx_ptr(x));
+                        store8(lsb,    vf_ptr());
                         break;
                     }
                     case 0x7: {
-                        // VX = VY - VX
-                        // VF = VY >= VX
-                        a.movzx(eax, vx_mem());
-                        a.movzx(ecx, vy_mem());
-
-                        a.xor_(edx, edx);
-                        a.cmp(ecx, eax);
-                        a.setae(dl); // dl = VY >= VX
-
-                        a.sub(cl, al);
-                        a.mov(vx_mem(), cl); // VX = VY - VX
-                        a.mov(vf_mem(), dl); // VF = dl flag
+                        // VX = VY - VX ;  VF = (VY >= VX) before subtraction
+                        auto* vx   = load8(vx_ptr(x));
+                        auto* vy   = load8(vy_ptr(y));
+                        auto* cmp  = ir.CreateICmpUGE(vy, vx);
+                        auto* flag = ir.CreateZExt(cmp, i8_ty);
+                        auto* res  = ir.CreateSub(vy, vx);
+                        store8(res,  vx_ptr(x));
+                        store8(flag, vf_ptr());
                         break;
                     }
                     case 0xE: {
-                        // VX <<= 1
-                        // VF = old msb
-                        if (lsm) { // LEGACY SHIFT MODE
-                            a.movzx(eax, vy_mem());
-                            a.mov(vx_mem(), al);
-                        }
-
-                        a.movzx(eax, vx_mem());
-                        a.mov(ecx, eax);
-
-                        a.shr(ecx, 7);
-                        a.and_(ecx, 1); // ecx = msb
-
-                        a.shl(al, 1);
-                        a.mov(vx_mem(), al); // VX = shifted
-                        a.mov(vf_mem(), cl); // VF = msb
+                        // VX <<= 1 ;  VF = old MSB
+                        if (lsm) store8(load8(vy_ptr(y)), vx_ptr(x));
+                        auto* vx      = load8(vx_ptr(x));
+                        auto* msb     = ir.CreateAnd(
+                            ir.CreateLShr(vx, ir.getInt8(7)), ir.getInt8(1));
+                        auto* shifted = ir.CreateShl(vx, ir.getInt8(1));
+                        store8(shifted, vx_ptr(x));
+                        store8(msb,    vf_ptr());
                         break;
                     }
                     default: break;
                 }
                 break;
             }
+
             case 0xA: {
-                a.mov(vi_mem(), nnn); // i = nnn;
+                store16(ir.getInt16(nnn), vi_ptr());
                 break;
             }
+
             case 0xC: {
-                // VX = rand() & NN
-
-                a.sub(rsp, 8); // bug fix: need to align with 16
-                // SysV abi requires 16 byte alignment when using call isntru
-
-                uint64_t rand_func = reinterpret_cast<uint64_t>(reinterpret_cast<void*>(&std::rand));
-
-                a.mov(rax, Imm(rand_func));
-                a.call(rax); // eax = rand()
-
-                a.add(rsp, 8); // restore stack
-
-                a.and_(eax, static_cast<int32_t>(nn & 0xFF));
-                a.mov(vx_mem(), al);
+                const uint64_t rand_addr =
+                    reinterpret_cast<uint64_t>(
+                        reinterpret_cast<void*>(&std::rand));
+                auto* rand_ft  = llvm::FunctionType::get(i32_ty, {}, false);
+                auto* rand_ptr = ir.CreateIntToPtr(
+                    llvm::ConstantInt::get(i64_ty, rand_addr), ptr_ty);
+                auto* rand_val = ir.CreateCall(rand_ft, rand_ptr, {});
+                auto* masked   = ir.CreateAnd(rand_val, ir.getInt32(nn & 0xFF));
+                auto* trunc    = ir.CreateTrunc(masked, i8_ty);
+                store8(trunc, vx_ptr(x));
                 break;
             }
+
             case 0xF: {
                 switch (nn) {
+
                     case 0x1E: {
                         // I += VX
-                        a.movzx(eax, vx_mem());
-                        a.movzx(ecx, vi_mem());
-
-                        a.add(ecx, eax);
-                        a.mov(vi_mem(), cx);
+                        auto* vxe = ir.CreateZExt(load8(vx_ptr(x)), i16_ty);
+                        auto* vi  = load16(vi_ptr());
+                        store16(ir.CreateAdd(vi, vxe), vi_ptr());
                         break;
                     }
                     case 0x29: {
-                        // I = 0x050 + (VX & 0xF) * 5
-                        // loads the VXth font sprite's address into I
-                        a.movzx(eax, vx_mem());
-                        a.and_(eax, 0xF);
-                        a.imul(eax, eax, 5);
-                        a.add(eax, 0x050);
-                        a.mov(vi_mem(), ax);
+                        // I = 0x050 + (VX & 0xF) * 5   (font sprite address)
+                        auto* vxe    = ir.CreateZExt(load8(vx_ptr(x)), i16_ty);
+                        auto* masked = ir.CreateAnd(vxe, ir.getInt16(0xF));
+                        auto* mul5   = ir.CreateMul(masked, ir.getInt16(5));
+                        auto* addr_v = ir.CreateAdd(mul5, ir.getInt16(0x050));
+                        store16(addr_v, vi_ptr());
                         break;
                     }
                     case 0x33: {
-                        // mem[I]=VX/100, mem[I+1]=(VX%100)/10, mem[I+2]=VX%10
-                        a.movzx(eax, vx_mem());   // eax = VX
-                        a.movzx(r8d, vi_mem());   // r8 = I
+                        auto* vx_e = ir.CreateZExt(load8(vx_ptr(x)), i32_ty);
+                        auto* vi   = ir.CreateZExt(load16(vi_ptr()), i64_ty);
 
-                        // hundreds
-                        a.xor_(edx, edx);
-                        a.mov(ecx, 100);
-                        a.div(ecx); // eax=VX/100, edx=VX%100
-                        a.mov(r9d, edx); // save remainder
-                        a.mov(byte_ptr(r12, r8, 0, 0), al);
+                        auto* hundreds = ir.CreateUDiv(vx_e, ir.getInt32(100));
+                        auto* rem100   = ir.CreateURem(vx_e, ir.getInt32(100));
+                        auto* tens     = ir.CreateUDiv(rem100, ir.getInt32(10));
+                        auto* ones     = ir.CreateURem(rem100, ir.getInt32(10));
 
-                        // tens / ones
-                        a.mov(eax, r9d);
-                        a.xor_(edx, edx);
-                        a.mov(ecx, 10);
-                        a.div(ecx); // eax=tens, edx=ones
-                        a.mov(byte_ptr(r12, r8, 0, 1), al);
-                        a.mov(byte_ptr(r12, r8, 0, 2), dl);
+                        auto* p0 = ir.CreateGEP(i8_ty, mem_arg, vi);
+                        store8(ir.CreateTrunc(hundreds, i8_ty), p0);
+
+                        auto* p1 = ir.CreateGEP(i8_ty, mem_arg,
+                            ir.CreateAdd(vi, ir.getInt64(1)));
+                        store8(ir.CreateTrunc(tens, i8_ty), p1);
+
+                        auto* p2 = ir.CreateGEP(i8_ty, mem_arg,
+                            ir.CreateAdd(vi, ir.getInt64(2)));
+                        store8(ir.CreateTrunc(ones, i8_ty), p2);
                         break;
                     }
                     case 0x55: {
-                        // store V0..VX to mem[I..I+X]
-                        a.movzx(ecx, vi_mem());   // rcx = I
+                        // Store V0..VX into mem[I .. I+X]
+                        auto* vi = ir.CreateZExt(load16(vi_ptr()), i64_ty);
                         for (uint8_t i = 0; i <= x; i++) {
-                            a.movzx(eax, byte_ptr(rbx, static_cast<int32_t>(V_OFF + i)));
-                            // eax has elem
-                            a.mov(byte_ptr(r12, rcx, 0, static_cast<int32_t>(i)), al);
+                            auto* pi = ir.CreateGEP(i8_ty, mem_arg,
+                                ir.CreateAdd(vi, ir.getInt64(i)));
+                            store8(load8(vx_ptr(i)), pi);
                         }
                         break;
                     }
                     case 0x65: {
-                        // load V0..VX from mem[I..I+X]
-                        a.movzx(ecx, vi_mem());   // rcx = I
+                        // Load V0..VX from mem[I .. I+X]
+                        auto* vi = ir.CreateZExt(load16(vi_ptr()), i64_ty);
                         for (uint8_t i = 0; i <= x; i++) {
-                            a.movzx(eax, byte_ptr(r12, rcx, 0, static_cast<int32_t>(i)));
-                            a.mov(byte_ptr(rbx, static_cast<int32_t>(V_OFF + i)), al);
+                            auto* pi = ir.CreateGEP(i8_ty, mem_arg,
+                                ir.CreateAdd(vi, ir.getInt64(i)));
+                            store8(load8(pi), vx_ptr(i));
                         }
                         break;
                     }
@@ -315,29 +327,65 @@ chip8::jit::JITFunc compile_trace(
         }
     }
 
-    a.mov(word_ptr(rbx, static_cast<int32_t>(PC_OFF)), static_cast<int32_t>(end_pc));
+    auto* pc_ptr_val = byte_gep(regs_arg, PC_OFF);
+    store16(ir.getInt16(end_pc), pc_ptr_val);
+    ir.CreateRetVoid();
 
-    // save back the callee saved regs
-    a.pop(r12);
-    a.pop(rbx);
-    a.ret();
+    if (llvm::verifyModule(*mod, &llvm::errs())) {
+        llvm::errs() << "[JIT] IR verification failed for " << fname << "\n";
+        return nullptr;
+    }
 
-    chip8::jit::JITFunc fn = nullptr;
-    asmjit::Error err = rt.add(&fn, &code);
+    auto tsm = llvm::orc::ThreadSafeModule(std::move(mod), std::move(ctx));
+    if (auto err = jit.addIRModule(std::move(tsm))) {
+        llvm::errs() << "[JIT] addIRModule: "
+                     << llvm::toString(std::move(err)) << "\n";
+        return nullptr;
+    }
 
-    if (err != asmjit::kErrorOk) return nullptr;
+    auto sym = jit.lookup(fname);
+    if (!sym) {
+        llvm::errs() << "[JIT] lookup failed: "
+                     << llvm::toString(sym.takeError()) << "\n";
+        return nullptr;
+    }
 
-    return fn;
+    return reinterpret_cast<chip8::jit::JITFunc>(sym->getValue());
 }
 
-}
+} // anonymous namespace
 
 
 namespace chip8::jit {
 
+
 struct JITManager::Impl {
-    asmjit::JitRuntime runtime;
+    std::unique_ptr<llvm::orc::LLJIT> jit;
+    std::atomic<uint64_t>             next_id{0};
+
+    Impl() {
+        llvm::InitializeNativeTarget();
+        llvm::InitializeNativeTargetAsmPrinter();
+
+        auto jit_or = llvm::orc::LLJITBuilder().create();
+        if (!jit_or) {
+            llvm::errs() << "[JIT] LLJIT creation failed: "
+                         << llvm::toString(jit_or.takeError()) << "\n";
+            std::abort();
+        }
+        jit = std::move(*jit_or);
+
+        auto gen = llvm::orc::DynamicLibrarySearchGenerator::GetForCurrentProcess(
+            jit->getDataLayout().getGlobalPrefix());
+        if (!gen) {
+            llvm::errs() << "[JIT] DynamicLibrarySearchGenerator: "
+                         << llvm::toString(gen.takeError()) << "\n";
+            std::abort();
+        }
+        jit->getMainJITDylib().addGenerator(std::move(*gen));
+    }
 };
+
 
 JITManager::JITManager(JITTable& table, chip8::Memory& memory)
     : impl(std::make_unique<Impl>()),
@@ -350,8 +398,7 @@ JITManager::JITManager(JITTable& table, chip8::Memory& memory)
 JITManager::~JITManager() {
     {
         std::lock_guard<std::mutex> lock(_mut);
-        // push poison pill
-        queue.push_back({0, false, true});
+        queue.push_back({0, false, /*stop=*/true});
     }
     cv.notify_one();
     if (jit_thread.joinable()) jit_thread.join();
@@ -378,17 +425,18 @@ void JITManager::thread_func() {
         if (order.stop) break;
 
         chip8::Word end_pc = 0;
-        JITFunc fn =
-            compile_trace(
-                impl->runtime,
-                order.start_pc,
-                memory.data(),
-                end_pc,
-                order.legacy_shift_mode
-            );
+        const uint64_t id = impl->next_id.fetch_add(1, std::memory_order_relaxed);
+
+        JITFunc fn = compile_trace(
+            *impl->jit,
+            order.start_pc,
+            memory.data(),
+            end_pc,
+            order.legacy_shift_mode,
+            id
+        );
 
         if (fn) {
-            // publish before patch
             table.store(order.start_pc, fn);
             memory.patch_jitcall(order.start_pc);
             std::clog << "[JIT] compiled 0x" << std::hex
