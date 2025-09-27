@@ -89,6 +89,31 @@ namespace chip8 {
                 for(auto& row : this->pixels) row.fill(false);
                 SDL_UpdateWindowSurface(this->window);
             }
+
+            std::array<std::array<bool, Screen_Width>, Screen_Height> capture_pixels() const {
+                return pixels;
+            }
+
+            // for snapshot restore
+            void restore_pixels(const std::array<std::array<bool, Screen_Width>, Screen_Height>& px) {
+                pixels = px;
+                SDL_FillRect(this->winsurface, NULL, SDL_MapRGB(this->winsurface->format, 0, 0, 0));
+                for (int y = 0; y < Screen_Height; ++y) {
+                    for (int x = 0; x < Screen_Width; ++x) {
+                        if (pixels[y][x]) {
+                            SDL_Rect rect = {
+                                x * this->scale,
+                                y * this->scale,
+                                this->scale,
+                                this->scale
+                            };
+                            SDL_FillRect(this->winsurface, &rect,
+                                SDL_MapRGB(this->winsurface->format, 255, 255, 255));
+                        }
+                    }
+                }
+                SDL_UpdateWindowSurface(this->window);
+            }
     };
 
     using Display = gen_Display<SCREEN_HEIGHT, SCREEN_WIDTH>;

@@ -8,10 +8,8 @@
 #include <cstdlib>
 #include <cstddef>
 #include <iostream>
-#include <type_traits>
 #include <vector>
 
-#include "../include/config.hh"
 #include "../include/interpreter.hh"
 #include "../include/instruction.hh"
 #include "../include/jit.hh"
